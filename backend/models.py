@@ -28,7 +28,26 @@ class GameStatus(str, Enum):
     LOST = "lost"
 
 
+# ── Grid cell types ───────────────────────────────────────────────────
+
+class CellType(str, Enum):
+    EMPTY = "empty"           # Passable grid cell (grey dot)
+    BLOCKED = "blocked"       # Obstacle (dark square)
+    CHECKPOINT = "checkpoint" # Must-visit node (coloured dot)
+    ORIGIN = "origin"         # Start node
+    DESTINATION = "destination"  # End node (open-path mode)
+
+
 # ── Graph primitives ──────────────────────────────────────────────────
+
+class GridCell(BaseModel):
+    """Represents one cell in the grid."""
+    row: int
+    col: int
+    cell_type: CellType = CellType.EMPTY
+    label: str = ""             # Label for checkpoint nodes (A, B, C …)
+    node_id: Optional[int] = None  # Only set for checkpoint/origin/destination cells
+
 
 class Node(BaseModel):
     id: int
@@ -71,6 +90,8 @@ class ValidationResponse(BaseModel):
     valid: bool                     # Is the path structurally valid?
     all_visited: bool               # Did the path visit every checkpoint?
     path_cost: float
+    optimal_cost: float = 0.0      # Best possible cost; 0 when not applicable
+    optimal_path: list[int] = []   # Full grid-cell path for non-optimal wins
     score: ScoreBreakdown
     message: str
 
@@ -86,6 +107,8 @@ class GameStateResponse(BaseModel):
     destination: Optional[int]      # Node id (only for open-path mode)
     time_limit: int                 # Seconds
     grid_size: int                  # e.g. 6, 8, 10
+    grid: list[list[str]]          # 2D array of cell types for rendering
+    checkpoints: list[dict]        # List of {node_id, row, col, label} for checkpoint cells
 
 
 # ── Internal game state (not exposed directly) ───────────────────────
@@ -103,3 +126,6 @@ class GameState(BaseModel):
     grid_size: int
     optimal_cost: float             # Pre-calculated; never sent to client
     created_at: float               # time.time()
+    grid: list[list[str]] = []     # 2D grid of cell types
+    checkpoints: list[dict] = []   # Checkpoint info for frontend
+    optimal_path: list[int] = []   # Full grid-cell node sequence for replay

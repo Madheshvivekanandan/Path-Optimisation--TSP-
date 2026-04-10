@@ -1,6 +1,6 @@
 /* ═══════════════════════════════════════════════════════════════════
    Path Optimisation (TSP) — Game Engine
-   Canvas renderer, interaction handler, and game state manager
+   DOM-based grid renderer, interaction handler, and game state manager
    ═══════════════════════════════════════════════════════════════════ */
 
 const API = '/api/game';
@@ -8,70 +8,26 @@ const API = '/api/game';
 // ── State ────────────────────────────────────────────────────────────
 let game = null;            // Server game state
 let path = [];              // Player's current path (node ids)
-let hoveredNode = null;     // Node under cursor
 let timerInterval = null;
 let timeRemaining = 0;
-let canvas, ctx;
-let canvasRect;
-let dpr;                    // devicePixelRatio
+let lastOptimalPath = [];   // Stored for replay
 
 // ── Derived maps (rebuilt each game) ─────────────────────────────────
 let nodeMap = {};           // id → node
 let edgeMap = {};           // "min-max" → edge
 let adjacency = {};         // id → Set<id>
+let posToNodeId = {};       // "row-col" → node id
+let nodeIdToPos = {};       // node id → {row, col}
+let checkpointIds = new Set();  // Set of checkpoint/origin/destination node ids
 
-// ── Visual constants ─────────────────────────────────────────────────
-const COLORS = {
-    grid:           'rgba(100, 140, 255, 0.05)',
-    gridDot:        'rgba(100, 140, 255, 0.12)',
-    edge:           'rgba(100, 140, 255, 0.15)',
-    edgeWeight:     'rgba(136, 146, 176, 0.7)',
-    node:           '#1a2254',
-    nodeBorder:     '#00d4ff',
-    nodeLabel:      '#e8ecf8',
-    origin:         '#00ffa3',
-    destination:    '#ff6b35',
-    pathLine:       '#00d4ff',
-    pathLineGlow:   'rgba(0, 212, 255, 0.35)',
-    visitedNode:    'rgba(0, 212, 255, 0.2)',
-    hoverRing:      'rgba(0, 212, 255, 0.4)',
-    invalidEdge:    '#ff3c5f',
-};
-
-const NODE_RADIUS = 22;
-const PADDING = 50;
-
-// ── Initialise ───────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════
+//  INITIALISE
+// ══════════════════════════════════════════════════════════════════════
 
 document.addEventListener('DOMContentLoaded', () => {
-    canvas = document.getElementById('gameCanvas');
-    ctx = canvas.getContext('2d');
-    dpr = window.devicePixelRatio || 1;
-
-    initParticles();
     bindSetupEvents();
     bindGameEvents();
-    window.addEventListener('resize', handleResize);
 });
-
-
-// ══════════════════════════════════════════════════════════════════════
-//  BACKGROUND PARTICLES
-// ══════════════════════════════════════════════════════════════════════
-
-function initParticles() {
-    const container = document.getElementById('bgParticles');
-    for (let i = 0; i < 40; i++) {
-        const p = document.createElement('div');
-        p.className = 'particle';
-        p.style.left = Math.random() * 100 + '%';
-        p.style.animationDuration = (8 + Math.random() * 14) + 's';
-        p.style.animationDelay = (Math.random() * 10) + 's';
-        p.style.width = p.style.height = (2 + Math.random() * 3) + 'px';
-        p.style.background = Math.random() > 0.5 ? '#00d4ff' : '#7b61ff';
-        container.appendChild(p);
-    }
-}
 
 
 // ══════════════════════════════════════════════════════════════════════
@@ -79,7 +35,6 @@ function initParticles() {
 // ══════════════════════════════════════════════════════════════════════
 
 function bindSetupEvents() {
-    // Toggle buttons in groups
     document.querySelectorAll('.btn-group').forEach(group => {
         group.querySelectorAll('.btn-option').forEach(btn => {
             btn.addEventListener('click', () => {
@@ -123,22 +78,35 @@ async function startNewGame() {
         return;
     }
 
-    startBtn.innerHTML = '<span class="btn-glow"></span>Start Game';
+    startBtn.textContent = 'Start Game';
     startBtn.disabled = false;
 
     // Build lookup maps
     nodeMap = {};
     edgeMap = {};
     adjacency = {};
+    posToNodeId = {};
+    nodeIdToPos = {};
+    checkpointIds = new Set();
+
     game.nodes.forEach(n => {
         nodeMap[n.id] = n;
         adjacency[n.id] = new Set();
+        const posKey = n.y + '-' + n.x;  // y=row, x=col
+        posToNodeId[posKey] = n.id;
+        nodeIdToPos[n.id] = { row: n.y, col: n.x };
     });
+
     game.edges.forEach(e => {
         const key = Math.min(e.source, e.target) + '-' + Math.max(e.source, e.target);
         edgeMap[key] = e;
         adjacency[e.source].add(e.target);
         adjacency[e.target].add(e.source);
+    });
+
+    // Build checkpoint set
+    game.checkpoints.forEach(cp => {
+        checkpointIds.add(cp.node_id);
     });
 
     // Initialise path with origin
@@ -151,7 +119,7 @@ async function startNewGame() {
 
     // Mode badge
     document.getElementById('modeBadge').querySelector('.hud-value').textContent =
-        game.mode === 'closed' ? 'Closed Loop' : 'Open Path';
+        game.mode === 'closed' ? 'Closed' : 'Open';
 
     // Timer
     timeRemaining = game.time_limit;
@@ -159,8 +127,7 @@ async function startNewGame() {
     clearInterval(timerInterval);
     timerInterval = setInterval(tickTimer, 1000);
 
-    handleResize();
-    render();
+    renderGrid();
     updateHUD();
 }
 
@@ -189,260 +156,175 @@ function updateTimerDisplay() {
     } else {
         hudItem.classList.remove('timer-warning');
     }
+    // Tick bounce
+    el.classList.remove('timer-tick');
+    void el.offsetWidth;
+    el.classList.add('timer-tick');
+    el.addEventListener('animationend', () => el.classList.remove('timer-tick'), { once: true });
 }
 
 
 // ══════════════════════════════════════════════════════════════════════
-//  CANVAS SIZING
+//  GRID RENDERING (DOM-based)
 // ══════════════════════════════════════════════════════════════════════
 
-function handleResize() {
-    if (!canvas) return;
-    const wrapper = document.getElementById('canvasWrapper');
-    const w = wrapper.clientWidth - 32;   // minus padding
-    const h = wrapper.clientHeight - 32;
-    const size = Math.min(w, h);
-    canvas.style.width = size + 'px';
-    canvas.style.height = size + 'px';
-    canvas.width = size * dpr;
-    canvas.height = size * dpr;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    canvasRect = canvas.getBoundingClientRect();
-    render();
-}
+function renderGrid() {
+    const board = document.getElementById('gridBoard');
+    board.innerHTML = '';
+    board.style.gridTemplateColumns = `repeat(${game.grid_size}, 1fr)`;
 
+    const totalCells = game.grid_size * game.grid_size;
 
-// ══════════════════════════════════════════════════════════════════════
-//  COORDINATE MAPPING
-// ══════════════════════════════════════════════════════════════════════
+    for (let row = 0; row < game.grid_size; row++) {
+        for (let col = 0; col < game.grid_size; col++) {
+            const cellType = game.grid[row][col];
+            const cell = document.createElement('div');
+            cell.className = 'grid-cell';
+            cell.dataset.row = row;
+            cell.dataset.col = col;
 
-function gridToCanvas(gx, gy) {
-    if (!game) return { x: 0, y: 0 };
-    const size = canvas.width / dpr;
-    const cellW = (size - PADDING * 2) / (game.grid_size - 1);
-    const cellH = (size - PADDING * 2) / (game.grid_size - 1);
-    return {
-        x: PADDING + gx * cellW,
-        y: PADDING + gy * cellH,
-    };
-}
+            // Stagger entrance animation — spread over 400 ms
+            const idx = row * game.grid_size + col;
+            cell.style.animationDelay = `${(idx / totalCells) * 400}ms`;
 
-function canvasToGrid(cx, cy) {
-    if (!game) return null;
-    const size = canvas.width / dpr;
-    const cellW = (size - PADDING * 2) / (game.grid_size - 1);
-    const cellH = (size - PADDING * 2) / (game.grid_size - 1);
-    const gx = (cx - PADDING) / cellW;
-    const gy = (cy - PADDING) / cellH;
-    return { gx, gy };
-}
+            switch (cellType) {
+                case 'blocked':
+                    cell.classList.add('cell-blocked');
+                    break;
+                case 'checkpoint':
+                    cell.classList.add('cell-checkpoint', 'cell-checkpoint-pulse');
+                    break;
+                case 'origin':
+                    cell.classList.add('cell-origin');
+                    break;
+                case 'destination':
+                    cell.classList.add('cell-destination');
+                    break;
+                default:
+                    cell.classList.add('cell-empty');
+                    break;
+            }
 
-function getNodeAtPos(cx, cy) {
-    if (!game) return null;
-    const hitRadius = NODE_RADIUS + 8;
-    for (const n of game.nodes) {
-        const pos = gridToCanvas(n.x, n.y);
-        const dx = pos.x - cx;
-        const dy = pos.y - cy;
-        if (dx * dx + dy * dy <= hitRadius * hitRadius) return n;
+            // Store node id on the cell element
+            const posKey = row + '-' + col;
+            if (posToNodeId[posKey] !== undefined) {
+                cell.dataset.nodeId = posToNodeId[posKey];
+            }
+
+            board.appendChild(cell);
+        }
     }
-    return null;
+
+    updatePathVisuals();
 }
 
-
-// ══════════════════════════════════════════════════════════════════════
-//  RENDERING
-// ══════════════════════════════════════════════════════════════════════
-
-function render() {
-    if (!ctx || !game) return;
-    const size = canvas.width / dpr;
-    ctx.clearRect(0, 0, size, size);
-
-    drawGrid(size);
-    drawEdges();
-    drawPath();
-    drawNodes();
-}
-
-function drawGrid(size) {
+function updatePathVisuals() {
     if (!game) return;
-    const gs = game.grid_size;
-    const cellW = (size - PADDING * 2) / (gs - 1);
-    const cellH = (size - PADDING * 2) / (gs - 1);
 
-    ctx.strokeStyle = COLORS.grid;
-    ctx.lineWidth = 0.5;
+    const board = document.getElementById('gridBoard');
+    const cells = board.querySelectorAll('.grid-cell');
+    const pathHead = path.length > 0 ? path[path.length - 1] : null;
 
-    for (let i = 0; i < gs; i++) {
-        // Vertical lines
-        const x = PADDING + i * cellW;
-        ctx.beginPath(); ctx.moveTo(x, PADDING); ctx.lineTo(x, PADDING + (gs - 1) * cellH); ctx.stroke();
-        // Horizontal lines
-        const y = PADDING + i * cellH;
-        ctx.beginPath(); ctx.moveTo(PADDING, y); ctx.lineTo(PADDING + (gs - 1) * cellW, y); ctx.stroke();
-    }
-
-    // Grid dots
-    ctx.fillStyle = COLORS.gridDot;
-    for (let i = 0; i < gs; i++) {
-        for (let j = 0; j < gs; j++) {
-            const x = PADDING + i * cellW;
-            const y = PADDING + j * cellH;
-            ctx.beginPath();
-            ctx.arc(x, y, 1.5, 0, Math.PI * 2);
-            ctx.fill();
-        }
-    }
-}
-
-function drawEdges() {
-    game.edges.forEach(e => {
-        if (e.blocked) return;
-        const a = gridToCanvas(nodeMap[e.source].x, nodeMap[e.source].y);
-        const b = gridToCanvas(nodeMap[e.target].x, nodeMap[e.target].y);
-
-        ctx.beginPath();
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(b.x, b.y);
-        ctx.strokeStyle = COLORS.edge;
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-
-        // Weight label (only if game has weighted edges, i.e. not all equal)
-        if (game.difficulty !== 'easy') {
-            const mx = (a.x + b.x) / 2;
-            const my = (a.y + b.y) / 2;
-            ctx.font = '500 10px Inter';
-            ctx.fillStyle = COLORS.edgeWeight;
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-
-            // Background pill for readability
-            const text = String(e.weight);
-            const tw = ctx.measureText(text).width + 8;
-            ctx.fillStyle = 'rgba(6,10,26,0.75)';
-            ctx.beginPath();
-            ctx.roundRect(mx - tw / 2, my - 8, tw, 16, 4);
-            ctx.fill();
-
-            ctx.fillStyle = COLORS.edgeWeight;
-            ctx.fillText(text, mx, my);
-        }
+    // Build a map of checkpoint labels
+    const cpLabelByNodeId = {};
+    game.checkpoints.forEach(cp => {
+        cpLabelByNodeId[cp.node_id] = cp;
     });
-}
 
-function drawPath() {
-    if (path.length < 2) return;
+    // Track which checkpoints are currently in the path (for ripple)
+    const visitedInPath = new Set(path.filter(id => checkpointIds.has(id)));
 
-    // Glow layer
-    ctx.beginPath();
-    for (let i = 0; i < path.length; i++) {
-        const n = nodeMap[path[i]];
-        const pos = gridToCanvas(n.x, n.y);
-        if (i === 0) ctx.moveTo(pos.x, pos.y);
-        else ctx.lineTo(pos.x, pos.y);
-    }
-    ctx.strokeStyle = COLORS.pathLineGlow;
-    ctx.lineWidth = 10;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.stroke();
+    cells.forEach(cell => {
+        const nodeId = parseInt(cell.dataset.nodeId);
+        const row = parseInt(cell.dataset.row);
+        const col = parseInt(cell.dataset.col);
+        const cellType = game.grid[row][col];
 
-    // Main line
-    ctx.beginPath();
-    for (let i = 0; i < path.length; i++) {
-        const n = nodeMap[path[i]];
-        const pos = gridToCanvas(n.x, n.y);
-        if (i === 0) ctx.moveTo(pos.x, pos.y);
-        else ctx.lineTo(pos.x, pos.y);
-    }
-    ctx.strokeStyle = COLORS.pathLine;
-    ctx.lineWidth = 3;
-    ctx.stroke();
+        // Remove all path-related classes
+        cell.classList.remove('in-path', 'path-trail', 'path-head', 'checkpoint-visited');
+        // Remove step number badges, connectors, and labels
+        cell.querySelectorAll('.step-number, .path-connector, .cell-label').forEach(el => el.remove());
 
-    // Direction arrows along the path
-    for (let i = 0; i < path.length - 1; i++) {
-        const a = gridToCanvas(nodeMap[path[i]].x, nodeMap[path[i]].y);
-        const b = gridToCanvas(nodeMap[path[i + 1]].x, nodeMap[path[i + 1]].y);
-        const mx = (a.x + b.x) / 2;
-        const my = (a.y + b.y) / 2;
-        const angle = Math.atan2(b.y - a.y, b.x - a.x);
-        const arrowSize = 6;
+        if (isNaN(nodeId)) return;
 
-        ctx.save();
-        ctx.translate(mx, my);
-        ctx.rotate(angle);
-        ctx.beginPath();
-        ctx.moveTo(arrowSize, 0);
-        ctx.lineTo(-arrowSize, -arrowSize);
-        ctx.lineTo(-arrowSize, arrowSize);
-        ctx.closePath();
-        ctx.fillStyle = COLORS.pathLine;
-        ctx.fill();
-        ctx.restore();
-    }
-}
+        // Determine path state for this cell
+        let lastPathIndex = -1;
+        for (let pi = path.length - 1; pi >= 0; pi--) {
+            if (path[pi] === nodeId) {
+                lastPathIndex = pi;
+                break;
+            }
+        }
+        const isInPath = lastPathIndex >= 0;
+        const isHead = nodeId === pathHead;
+        const isCheckpoint = checkpointIds.has(nodeId);
 
-function drawNodes() {
-    const pathSet = new Set(path);
+        if (isInPath) {
+            if (isHead) {
+                cell.classList.add('path-head');
+            } else if (isCheckpoint) {
+                cell.classList.add('checkpoint-visited');
+            } else {
+                cell.classList.add('path-trail');
+            }
 
-    game.nodes.forEach(n => {
-        const pos = gridToCanvas(n.x, n.y);
-        const isInPath = pathSet.has(n.id);
-        const isOrigin = n.is_origin;
-        const isDest = n.is_destination;
-        const isHovered = hoveredNode && hoveredNode.id === n.id;
-        const isLast = path.length > 0 && path[path.length - 1] === n.id;
-
-        // Outer glow for origin/destination
-        if (isOrigin || isDest) {
-            ctx.beginPath();
-            ctx.arc(pos.x, pos.y, NODE_RADIUS + 8, 0, Math.PI * 2);
-            ctx.fillStyle = isOrigin
-                ? 'rgba(0, 255, 163, 0.08)'
-                : 'rgba(255, 107, 53, 0.08)';
-            ctx.fill();
+            // Inject collect-ripple for checkpoints (once per visit)
+            if (isCheckpoint && !cell.querySelector('.collect-ripple')) {
+                const ripple = document.createElement('span');
+                ripple.className = 'collect-ripple';
+                cell.appendChild(ripple);
+                // Remove after animation completes so it can re-fire on undo+redo
+                ripple.addEventListener('animationend', () => ripple.remove(), { once: true });
+            }
+        } else {
+            // Remove stale ripple if undone
+            cell.querySelectorAll('.collect-ripple').forEach(el => el.remove());
         }
 
-        // Hover ring
-        if (isHovered) {
-            ctx.beginPath();
-            ctx.arc(pos.x, pos.y, NODE_RADIUS + 6, 0, Math.PI * 2);
-            ctx.strokeStyle = COLORS.hoverRing;
-            ctx.lineWidth = 2;
-            ctx.stroke();
+        // Set label text
+        let labelSpan = cell.querySelector('.cell-label');
+        if (!labelSpan) {
+            labelSpan = document.createElement('span');
+            labelSpan.className = 'cell-label';
+            cell.prepend(labelSpan);
+        }
+        if (cellType === 'origin') {
+            labelSpan.textContent = 'S';
+        } else if (cellType === 'destination') {
+            labelSpan.textContent = 'E';
+        } else if (cellType === 'checkpoint') {
+            const cp = cpLabelByNodeId[nodeId];
+            labelSpan.textContent = cp ? cp.label : '';
+        } else {
+            labelSpan.textContent = '';
         }
 
-        // Node circle
-        ctx.beginPath();
-        ctx.arc(pos.x, pos.y, NODE_RADIUS, 0, Math.PI * 2);
-        ctx.fillStyle = isInPath ? 'rgba(0, 212, 255, 0.15)' : COLORS.node;
-        ctx.fill();
+        // Add step number and connectors for path cells
+        if (isInPath && lastPathIndex >= 0) {
+            if (isCheckpoint) {
+                const badge = document.createElement('span');
+                badge.className = 'step-number';
+                badge.textContent = lastPathIndex + 1;
+                cell.appendChild(badge);
+            }
 
-        // Border
-        let borderColor = COLORS.nodeBorder;
-        if (isOrigin) borderColor = COLORS.origin;
-        if (isDest) borderColor = COLORS.destination;
-        if (isLast) borderColor = '#ffffff';
+            if (lastPathIndex < path.length - 1) {
+                const nextId = path[lastPathIndex + 1];
+                const nextPos = nodeIdToPos[nextId];
+                if (nextPos) {
+                    let direction = null;
+                    if (nextPos.row === row && nextPos.col === col + 1) direction = 'right';
+                    else if (nextPos.row === row && nextPos.col === col - 1) direction = 'left';
+                    else if (nextPos.row === row + 1 && nextPos.col === col) direction = 'down';
+                    else if (nextPos.row === row - 1 && nextPos.col === col) direction = 'up';
 
-        ctx.strokeStyle = borderColor;
-        ctx.lineWidth = isInPath ? 2.5 : 1.5;
-        ctx.stroke();
-
-        // Label
-        ctx.font = '600 14px Outfit';
-        ctx.fillStyle = COLORS.nodeLabel;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(n.label, pos.x, pos.y);
-
-        // Origin / Destination badge
-        if (isOrigin || isDest) {
-            const badge = isOrigin ? 'START' : 'END';
-            ctx.font = '600 8px Inter';
-            ctx.fillStyle = isOrigin ? COLORS.origin : COLORS.destination;
-            ctx.fillText(badge, pos.x, pos.y + NODE_RADIUS + 12);
+                    if (direction) {
+                        const connector = document.createElement('span');
+                        connector.className = `path-connector connector-${direction}`;
+                        cell.appendChild(connector);
+                    }
+                }
+            }
         }
     });
 }
@@ -453,39 +335,31 @@ function drawNodes() {
 // ══════════════════════════════════════════════════════════════════════
 
 function bindGameEvents() {
-    canvas.addEventListener('mousemove', (e) => {
-        if (!game) return;
-        const rect = canvas.getBoundingClientRect();
-        const cx = e.clientX - rect.left;
-        const cy = e.clientY - rect.top;
-        const prev = hoveredNode;
-        hoveredNode = getNodeAtPos(cx, cy);
-        if (prev !== hoveredNode) render();
-        canvas.style.cursor = hoveredNode ? 'pointer' : 'default';
-    });
+    const board = document.getElementById('gridBoard');
 
-    canvas.addEventListener('click', (e) => {
+    board.addEventListener('click', (e) => {
         if (!game || game.status !== 'active') return;
-        const rect = canvas.getBoundingClientRect();
-        const cx = e.clientX - rect.left;
-        const cy = e.clientY - rect.top;
-        const node = getNodeAtPos(cx, cy);
-        if (!node) return;
+        const cell = e.target.closest('.grid-cell');
+        if (!cell) return;
 
-        addNodeToPath(node.id);
+        const nodeId = parseInt(cell.dataset.nodeId);
+        if (isNaN(nodeId)) return;  // Blocked cell or no node
+
+        addNodeToPath(nodeId, cell);
     });
 
     // Touch support
-    canvas.addEventListener('touchstart', (e) => {
+    board.addEventListener('touchstart', (e) => {
         if (!game || game.status !== 'active') return;
         e.preventDefault();
         const touch = e.touches[0];
-        const rect = canvas.getBoundingClientRect();
-        const cx = touch.clientX - rect.left;
-        const cy = touch.clientY - rect.top;
-        const node = getNodeAtPos(cx, cy);
-        if (!node) return;
-        addNodeToPath(node.id);
+        const cell = document.elementFromPoint(touch.clientX, touch.clientY);
+        if (!cell || !cell.classList.contains('grid-cell')) return;
+
+        const nodeId = parseInt(cell.dataset.nodeId);
+        if (isNaN(nodeId)) return;
+
+        addNodeToPath(nodeId, cell);
     }, { passive: false });
 
     document.getElementById('undoBtn').addEventListener('click', undoLast);
@@ -493,71 +367,109 @@ function bindGameEvents() {
     document.getElementById('submitBtn').addEventListener('click', submitPath);
     document.getElementById('newGameBtn').addEventListener('click', () => {
         clearInterval(timerInterval);
+        document.getElementById('replayBanner').style.display = 'none';
+        document.getElementById('gridBoard').classList.remove('replay-active');
         document.getElementById('gameArea').style.display = 'none';
         document.getElementById('setupPanel').style.display = '';
     });
     document.getElementById('playAgainBtn').addEventListener('click', () => {
         document.getElementById('resultModal').style.display = 'none';
+        document.getElementById('replayBanner').style.display = 'none';
+        document.getElementById('gridBoard').classList.remove('replay-active');
         document.getElementById('gameArea').style.display = 'none';
         document.getElementById('setupPanel').style.display = '';
     });
+    document.getElementById('showOptimalBtn').addEventListener('click', () => {
+        document.getElementById('resultModal').style.display = 'none';
+        replayOptimalPath();
+    });
+    document.getElementById('replayDoneBtn').addEventListener('click', () => {
+        document.getElementById('replayBanner').style.display = 'none';
+        document.getElementById('gridBoard').classList.remove('replay-active');
+        clearReplayVisuals();
+        updatePathVisuals();
+    });
 }
 
-function addNodeToPath(nodeId) {
+function addNodeToPath(nodeId, cellElement) {
     const lastId = path[path.length - 1];
 
     // Don't allow clicking the same node twice in a row
     if (nodeId === lastId) return;
 
-    // Check edge exists from last node
+    // Check if cell is blocked
+    const node = nodeMap[nodeId];
+    if (!node) return;
+
+    // Check edge exists from last node (must be adjacent on grid)
     if (path.length > 0) {
         if (!adjacency[lastId] || !adjacency[lastId].has(nodeId)) {
-            // Flash invalid
-            flashInvalidEdge(lastId, nodeId);
+            flashInvalid(cellElement);
             return;
         }
     }
 
-    // In closed-loop mode, allow origin to be re-added only as the final step
+    // In closed-loop mode, allow origin to be re-added only after visiting all checkpoints
     if (nodeId === game.origin && path.length > 1 && game.mode === 'closed') {
         path.push(nodeId);
-        render();
+        updatePathVisuals();
         updateHUD();
         return;
     }
 
-    // Don't visit a non-origin node twice
-    if (path.includes(nodeId) && nodeId !== game.origin) {
+    // Allow revisiting non-checkpoint cells (the player walks through the grid)
+    // But don't allow revisiting checkpoint cells (they should be visited once)
+    if (checkpointIds.has(nodeId) && path.includes(nodeId)) {
         return;
     }
 
     path.push(nodeId);
-    render();
+    updatePathVisuals();
     updateHUD();
+
+    // Pop animation on the newly added cell
+    if (cellElement) {
+        cellElement.classList.remove('cell-pop');
+        void cellElement.offsetWidth; // force reflow
+        cellElement.classList.add('cell-pop');
+        cellElement.addEventListener('animationend', () => cellElement.classList.remove('cell-pop'), { once: true });
+    }
 }
 
 function undoLast() {
-    if (path.length <= 1) return;   // Keep origin
+    if (path.length <= 1) return;
+    const removedId = path[path.length - 1];
     path.pop();
-    render();
+    updatePathVisuals();
     updateHUD();
+
+    // Shrink animation on the removed cell
+    const pos = nodeIdToPos[removedId];
+    if (pos) {
+        const cell = document.querySelector(`.grid-cell[data-row="${pos.row}"][data-col="${pos.col}"]`);
+        if (cell) {
+            cell.classList.remove('cell-undo');
+            void cell.offsetWidth;
+            cell.classList.add('cell-undo');
+            cell.addEventListener('animationend', () => cell.classList.remove('cell-undo'), { once: true });
+        }
+    }
 }
 
 function clearPath() {
     if (!game) return;
     path = [game.origin];
-    render();
+    updatePathVisuals();
     updateHUD();
 }
 
-function flashInvalidEdge(from, to) {
-    // Visual feedback: briefly flash canvas border red
-    const wrapper = document.getElementById('canvasWrapper');
-    wrapper.style.borderColor = COLORS.invalidEdge;
-    wrapper.style.boxShadow = `0 0 20px ${COLORS.invalidEdge}40`;
+function flashInvalid(cellElement) {
+    const board = document.getElementById('gridBoard');
+    board.classList.add('flash-error');
+    if (cellElement) cellElement.classList.add('flash-invalid');
     setTimeout(() => {
-        wrapper.style.borderColor = '';
-        wrapper.style.boxShadow = '';
+        board.classList.remove('flash-error');
+        if (cellElement) cellElement.classList.remove('flash-invalid');
     }, 300);
 }
 
@@ -570,9 +482,10 @@ function updateHUD() {
     const cost = computeLocalPathCost();
     document.getElementById('pathCostDisplay').textContent = cost.toFixed(1);
 
-    const uniqueVisited = new Set(path);
+    // Count visited checkpoints
+    const visitedCheckpoints = new Set(path.filter(id => checkpointIds.has(id)));
     document.getElementById('nodesVisited').textContent =
-        `${uniqueVisited.size} / ${game.nodes.length}`;
+        `${visitedCheckpoints.size} / ${checkpointIds.size}`;
 }
 
 function computeLocalPathCost() {
@@ -594,8 +507,11 @@ async function submitPath() {
     if (!game) return;
 
     const submitBtn = document.getElementById('submitBtn');
+    const board = document.getElementById('gridBoard');
     submitBtn.disabled = true;
-    submitBtn.textContent = 'Checking…';
+    submitBtn.classList.add('loading');
+    submitBtn.innerHTML = '<span class="btn-spinner"></span> Checking…';
+    board.classList.add('validating');
 
     try {
         const resp = await fetch(`${API}/${game.game_id}/validate`, {
@@ -605,12 +521,15 @@ async function submitPath() {
         });
         const result = await resp.json();
         clearInterval(timerInterval);
+        board.classList.remove('validating');
         showResult(result);
     } catch (e) {
         alert('Failed to validate path.');
+        board.classList.remove('validating');
     }
 
-    submitBtn.innerHTML = '<span class="btn-glow"></span>✓ Submit Path';
+    submitBtn.innerHTML = '✓ Submit Path';
+    submitBtn.classList.remove('loading');
     submitBtn.disabled = false;
 }
 
@@ -626,46 +545,192 @@ function showResult(result) {
     const message = document.getElementById('resultMessage');
     const breakdown = document.getElementById('scoreBreakdown');
     const compare = document.getElementById('pathCompare');
+    const effWrap = document.getElementById('efficiencyBarWrap');
+    const effFill = document.getElementById('efficiencyBarFill');
+    const effPct  = document.getElementById('efficiencyPct');
+    const showOptBtn = document.getElementById('showOptimalBtn');
+
+    // Reset optional elements
+    effWrap.style.display = 'none';
+    showOptBtn.style.display = 'none';
 
     if (result.all_visited && result.valid) {
-        // Win
         icon.textContent = result.score.is_optimal ? '🏆' : '✅';
         title.textContent = result.score.is_optimal ? 'Perfect Route!' : 'Path Complete!';
-        title.style.color = result.score.is_optimal ? '#ffd700' : '#00ffa3';
+        title.style.color = result.score.is_optimal ? '#fbbf24' : '#22c55e';
         message.textContent = result.message;
 
-        document.getElementById('scoreBase').textContent = result.score.base;
-        document.getElementById('scoreEfficiency').textContent = result.score.efficiency_bonus;
-        document.getElementById('scoreTime').textContent = result.score.time_bonus;
-        document.getElementById('scoreTotal').textContent = result.score.total;
+        // Animate score numbers counting up
+        animateCount('scoreBase', 0, result.score.base, 600);
+        animateCount('scoreEfficiency', 0, result.score.efficiency_bonus, 800);
+        animateCount('scoreTime', 0, result.score.time_bonus, 700);
+        animateCount('scoreTotal', 0, result.score.total, 1000);
         breakdown.style.display = '';
 
-        // Path comparison (only show if we got the actual score)
-        if (result.score.total > 0) {
+        if (result.optimal_cost && result.optimal_cost > 0) {
             compare.style.display = '';
             document.getElementById('yourCost').textContent = result.path_cost.toFixed(1);
-            // Calculate optimal from efficiency: optimal = player_cost * efficiency / 1000
-            const optimalApprox = result.path_cost * result.score.efficiency_bonus / 1000;
-            document.getElementById('optimalCost').textContent = optimalApprox.toFixed(1);
+            document.getElementById('optimalCost').textContent = result.optimal_cost.toFixed(1);
+
+            // Efficiency bar
+            const pct = Math.min(100, Math.round((result.optimal_cost / result.path_cost) * 100));
+            effWrap.style.display = '';
+            effPct.textContent = pct + '%';
+            // Animate bar fill after a short delay
+            setTimeout(() => {
+                effFill.style.width = pct + '%';
+                effFill.style.background = pct >= 90
+                    ? '#22c55e'
+                    : pct >= 65
+                    ? '#f97316'
+                    : '#ef4444';
+            }, 200);
         } else {
             compare.style.display = 'none';
         }
 
-        // Confetti for optimal or win
+        // Store optimal path for replay and show button if not optimal
+        if (!result.score.is_optimal && result.optimal_path && result.optimal_path.length > 0) {
+            lastOptimalPath = result.optimal_path;
+            showOptBtn.style.display = '';
+        }
+
         if (result.score.is_optimal) {
             fireConfetti();
         }
     } else {
-        // Loss or invalid path
         icon.textContent = result.message.includes('Time') ? '⏰' : '❌';
         title.textContent = 'Not Quite!';
-        title.style.color = '#ff6b35';
+        title.style.color = '#f97316';
         message.textContent = result.message;
         breakdown.style.display = 'none';
         compare.style.display = 'none';
     }
 
     modal.style.display = '';
+}
+
+// Count-up animation helper
+function animateCount(elId, from, to, duration) {
+    const el = document.getElementById(elId);
+    if (!el) return;
+    const start = performance.now();
+    function step(now) {
+        const elapsed = now - start;
+        const progress = Math.min(elapsed / duration, 1);
+        // Ease-out cubic
+        const eased = 1 - Math.pow(1 - progress, 3);
+        el.textContent = Math.round(from + (to - from) * eased);
+        if (progress < 1) requestAnimationFrame(step);
+    }
+    requestAnimationFrame(step);
+}
+
+
+// ══════════════════════════════════════════════════════════════════════
+//  OPTIMAL PATH REPLAY
+// ══════════════════════════════════════════════════════════════════════
+
+function clearReplayVisuals() {
+    document.querySelectorAll('.grid-cell').forEach(cell => {
+        cell.classList.remove('optimal-trail', 'optimal-head', 'optimal-checkpoint');
+        cell.querySelectorAll('.path-connector.optimal-connector').forEach(el => el.remove());
+    });
+}
+
+function getCellElement(nodeId) {
+    const pos = nodeIdToPos[nodeId];
+    if (!pos) return null;
+    return document.querySelector(`.grid-cell[data-row="${pos.row}"][data-col="${pos.col}"]`);
+}
+
+function replayOptimalPath() {
+    if (!lastOptimalPath || lastOptimalPath.length === 0) return;
+
+    const board = document.getElementById('gridBoard');
+    const banner = document.getElementById('replayBanner');
+    const yourCostEl = document.getElementById('replayYourCost');
+    const bestCostEl = document.getElementById('replayBestCost');
+    const doneBtn = document.getElementById('replayDoneBtn');
+
+    // Compute displayed costs
+    let yourCost = 0;
+    for (let i = 0; i < path.length - 1; i++) {
+        const key = Math.min(path[i], path[i + 1]) + '-' + Math.max(path[i], path[i + 1]);
+        const edge = edgeMap[key];
+        if (edge) yourCost += edge.weight;
+    }
+    let optCost = 0;
+    for (let i = 0; i < lastOptimalPath.length - 1; i++) {
+        const key = Math.min(lastOptimalPath[i], lastOptimalPath[i + 1]) + '-' +
+                    Math.max(lastOptimalPath[i], lastOptimalPath[i + 1]);
+        const edge = edgeMap[key];
+        if (edge) optCost += edge.weight;
+    }
+    yourCostEl.textContent = `Your route: ${yourCost.toFixed(1)}`;
+    bestCostEl.textContent = `Optimal: ${optCost.toFixed(1)}`;
+
+    // Show banner and activate board state
+    banner.style.display = '';
+    board.classList.add('replay-active');
+    doneBtn.disabled = true;
+
+    // Clear player path visuals and replay visuals
+    clearReplayVisuals();
+
+    let prevCell = null;
+    const STEP_MS = 160;
+
+    lastOptimalPath.forEach((nodeId, i) => {
+        setTimeout(() => {
+            // Demote previous head to trail
+            if (prevCell) {
+                prevCell.classList.remove('optimal-head');
+                prevCell.classList.add('optimal-trail');
+                if (checkpointIds.has(parseInt(prevCell.dataset.nodeId))) {
+                    prevCell.classList.add('optimal-checkpoint');
+                }
+            }
+
+            const cell = getCellElement(nodeId);
+            if (cell) {
+                cell.classList.add('optimal-head');
+
+                // Draw connector from previous cell
+                if (prevCell) {
+                    const pRow = parseInt(prevCell.dataset.row);
+                    const pCol = parseInt(prevCell.dataset.col);
+                    const cRow = parseInt(cell.dataset.row);
+                    const cCol = parseInt(cell.dataset.col);
+                    let dir = null;
+                    if (cRow === pRow && cCol === pCol + 1) dir = 'right';
+                    else if (cRow === pRow && cCol === pCol - 1) dir = 'left';
+                    else if (cRow === pRow + 1 && cCol === pCol) dir = 'down';
+                    else if (cRow === pRow - 1 && cCol === pCol) dir = 'up';
+                    if (dir) {
+                        const conn = document.createElement('span');
+                        conn.className = `path-connector connector-${dir} optimal-connector`;
+                        prevCell.appendChild(conn);
+                    }
+                }
+
+                // Ripple on checkpoints
+                if (checkpointIds.has(nodeId) && !cell.querySelector('.collect-ripple')) {
+                    const ripple = document.createElement('span');
+                    ripple.className = 'collect-ripple';
+                    cell.appendChild(ripple);
+                    ripple.addEventListener('animationend', () => ripple.remove(), { once: true });
+                }
+
+                prevCell = cell;
+            }
+
+            // Done
+            if (i === lastOptimalPath.length - 1) {
+                doneBtn.disabled = false;
+            }
+        }, i * STEP_MS);
+    });
 }
 
 
@@ -680,7 +745,7 @@ function fireConfetti() {
     cvs.height = window.innerHeight;
 
     const pieces = [];
-    const colors = ['#00d4ff', '#00ffa3', '#ff6b35', '#ff3cac', '#7b61ff', '#ffd700'];
+    const colors = ['#1ba3a0', '#22c55e', '#f97316', '#ef4444', '#8b5cf6', '#fbbf24'];
 
     for (let i = 0; i < 160; i++) {
         pieces.push({

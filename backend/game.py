@@ -26,7 +26,9 @@ from graph_generator import generate_graph
 from tsp_solver import (
     compute_path_cost,
     solve_tsp_cycle,
+    solve_tsp_cycle_with_path,
     solve_tsp_path,
+    solve_tsp_path_with_path,
 )
 
 router = APIRouter(prefix="/api/game", tags=["game"])
@@ -42,54 +44,73 @@ def _edge_dicts(game: GameState) -> list[dict]:
 
 # ── POST /api/game/new ───────────────────────────────────────────────
 
+MAX_GENERATION_RETRIES = 20
+
+
 @router.post("/new", response_model=GameStateResponse)
 def new_game(req: NewGameRequest):
-    nodes, edges, origin, destination, time_limit, grid_size = generate_graph(
-        req.difficulty, req.mode
-    )
+    for attempt in range(MAX_GENERATION_RETRIES):
+        nodes, edges, origin, destination, time_limit, grid_size, grid_2d, checkpoints = generate_graph(
+            req.difficulty, req.mode
+        )
 
-    # Build game state
-    game = GameState(
-        difficulty=req.difficulty,
-        mode=req.mode,
-        nodes=nodes,
-        edges=edges,
-        origin=origin,
-        destination=destination,
-        time_limit=time_limit,
-        grid_size=grid_size,
-        optimal_cost=0.0,      # Placeholder – computed below
-        created_at=time.time(),
-    )
+        # Build game state
+        game = GameState(
+            difficulty=req.difficulty,
+            mode=req.mode,
+            nodes=nodes,
+            edges=edges,
+            origin=origin,
+            destination=destination,
+            time_limit=time_limit,
+            grid_size=grid_size,
+            optimal_cost=0.0,      # Placeholder – computed below
+            created_at=time.time(),
+            grid=grid_2d,
+            checkpoints=checkpoints,
+        )
 
-    # Compute optimal solution
-    node_ids = [n.id for n in nodes]
-    edge_dicts = _edge_dicts(game)
+        # Compute optimal solution — only among checkpoint/origin/destination nodes
+        checkpoint_node_ids = [cp["node_id"] for cp in checkpoints]
+        edge_dicts = _edge_dicts(game)
 
-    if req.mode == GameMode.CLOSED:
-        game.optimal_cost = solve_tsp_cycle(node_ids, edge_dicts, origin)
-    else:
-        game.optimal_cost = solve_tsp_path(node_ids, edge_dicts, origin, destination)
+        if req.mode == GameMode.CLOSED:
+            optimal_cost, optimal_path = solve_tsp_cycle_with_path(checkpoint_node_ids, edge_dicts, origin)
+        else:
+            optimal_cost, optimal_path = solve_tsp_path_with_path(checkpoint_node_ids, edge_dicts, origin, destination)
 
-    # Guard against unsolvable puzzles (should not happen with MST protection)
-    if math.isinf(game.optimal_cost):
-        # Retry once with a fresh graph
-        return new_game(req)
+        game.optimal_cost = optimal_cost
+        game.optimal_path = optimal_path
 
-    _games[game.game_id] = game
+        # Guard 1: unsolvable puzzle (no valid tour/path)
+        if math.isinf(game.optimal_cost):
+            continue
 
-    return GameStateResponse(
-        game_id=game.game_id,
-        difficulty=game.difficulty,
-        mode=game.mode,
-        status=game.status,
-        nodes=game.nodes,
-        edges=[e for e in game.edges if not e.blocked],   # Hide blocked edges from client
-        origin=game.origin,
-        destination=game.destination,
-        time_limit=game.time_limit,
-        grid_size=game.grid_size,
-    )
+        # Guard 2: optimal cost must be achievable within the time limit
+        # Allow a generous multiplier so non-optimal human paths can still finish
+        max_reasonable_cost = time_limit * 1.5
+        if game.optimal_cost > max_reasonable_cost:
+            continue
+
+        _games[game.game_id] = game
+
+        return GameStateResponse(
+            game_id=game.game_id,
+            difficulty=game.difficulty,
+            mode=game.mode,
+            status=game.status,
+            nodes=game.nodes,
+            edges=[e for e in game.edges if not e.blocked],
+            origin=game.origin,
+            destination=game.destination,
+            time_limit=game.time_limit,
+            grid_size=game.grid_size,
+            grid=game.grid,
+            checkpoints=game.checkpoints,
+        )
+
+    # All retries exhausted — raise a clear error
+    raise HTTPException(503, "Unable to generate a solvable puzzle. Please try again.")
 
 
 # ── GET /api/game/{game_id} ──────────────────────────────────────────
@@ -111,6 +132,8 @@ def get_game(game_id: str):
         destination=game.destination,
         time_limit=game.time_limit,
         grid_size=game.grid_size,
+        grid=game.grid,
+        checkpoints=game.checkpoints,
     )
 
 
@@ -123,7 +146,7 @@ def validate_path(game_id: str, req: ValidatePathRequest):
         raise HTTPException(404, "Game not found")
 
     path = req.path
-    node_ids = {n.id for n in game.nodes}
+    checkpoint_ids = {cp["node_id"] for cp in game.checkpoints}
     edge_dicts = _edge_dicts(game)
 
     # ── Structural checks ─────────────────────────────────────────
@@ -157,7 +180,7 @@ def validate_path(game_id: str, req: ValidatePathRequest):
             message="Open path must end at the destination node.",
         )
 
-    # 4. Compute cost (validates edges exist)
+    # 4. Compute cost (validates edges exist between consecutive steps)
     path_cost = compute_path_cost(path, edge_dicts)
     if path_cost is None:
         return ValidationResponse(
@@ -165,33 +188,22 @@ def validate_path(game_id: str, req: ValidatePathRequest):
             all_visited=False,
             path_cost=0,
             score=ScoreBreakdown(),
-            message="Invalid path: some edges do not exist or are blocked.",
+            message="Invalid path: some steps do not connect adjacent cells.",
         )
 
-    # 5. Check all nodes visited (ignore origin duplicate in closed loop)
+    # 5. Check all checkpoint nodes visited
     visited = set(path)
-    all_visited = node_ids.issubset(visited)
+    all_visited = checkpoint_ids.issubset(visited)
 
     if not all_visited:
-        missing = node_ids - visited
-        labels = [n.label for n in game.nodes if n.id in missing]
+        missing = checkpoint_ids - visited
+        labels = [cp["label"] for cp in game.checkpoints if cp["node_id"] in missing]
         return ValidationResponse(
             valid=True,
             all_visited=False,
             path_cost=path_cost,
             score=ScoreBreakdown(),
             message=f"Missing checkpoints: {', '.join(labels)}",
-        )
-
-    # 6. Check for duplicate visits (except origin in closed loop)
-    interior = path[1:-1] if game.mode == GameMode.CLOSED else path[1:]
-    if len(interior) != len(set(interior)):
-        return ValidationResponse(
-            valid=False,
-            all_visited=True,
-            path_cost=path_cost,
-            score=ScoreBreakdown(),
-            message="Path visits some nodes more than once.",
         )
 
     # ── Scoring ───────────────────────────────────────────────────
@@ -222,6 +234,8 @@ def validate_path(game_id: str, req: ValidatePathRequest):
         valid=True,
         all_visited=True,
         path_cost=path_cost,
+        optimal_cost=game.optimal_cost,
+        optimal_path=[] if is_optimal else game.optimal_path,
         score=score,
         message=label,
     )

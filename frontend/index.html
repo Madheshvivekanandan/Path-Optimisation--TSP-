@@ -7,12 +7,10 @@
     <title>Path Optimisation — TSP Puzzle Game</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Outfit:wght@600;700;800&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <!-- ── Animated background particles ── -->
-    <div class="bg-particles" id="bgParticles"></div>
 
     <!-- ── Main container ── -->
     <div class="app-container">
@@ -20,14 +18,19 @@
         <!-- ── Header ── -->
         <header class="header">
             <div class="logo">
-                <span class="logo-icon">◇</span>
+                <div class="logo-dots">
+                    <span class="dot d1"></span>
+                    <span class="dot d2"></span>
+                    <span class="dot d3"></span>
+                    <span class="dot d4"></span>
+                </div>
                 <h1>Path Optimiser</h1>
             </div>
-            <p class="tagline">Solve the Travelling Salesman Challenge</p>
+            <p class="tagline">Find the shortest route through all checkpoints</p>
         </header>
 
         <!-- ── Setup Panel (shown before game starts) ── -->
-        <div class="setup-panel glass-panel" id="setupPanel">
+        <div class="setup-panel" id="setupPanel">
             <h2>New Game</h2>
 
             <div class="setup-row">
@@ -48,7 +51,6 @@
             </div>
 
             <button class="btn-primary" id="startBtn">
-                <span class="btn-glow"></span>
                 Start Game
             </button>
         </div>
@@ -58,49 +60,97 @@
 
             <!-- ── Top HUD ── -->
             <div class="hud">
-                <div class="hud-item glass-pill">
-                    <span class="hud-label">Time</span>
-                    <span class="hud-value" id="timerDisplay">60</span>
+                <div class="hud-item">
+                    <span class="hud-icon">⏱</span>
+                    <div class="hud-text">
+                        <span class="hud-label">Time</span>
+                        <span class="hud-value" id="timerDisplay">60</span>
+                    </div>
                 </div>
-                <div class="hud-item glass-pill">
-                    <span class="hud-label">Path Cost</span>
-                    <span class="hud-value" id="pathCostDisplay">0</span>
+                <div class="hud-item">
+                    <span class="hud-icon">📏</span>
+                    <div class="hud-text">
+                        <span class="hud-label">Steps</span>
+                        <span class="hud-value" id="pathCostDisplay">0</span>
+                    </div>
                 </div>
-                <div class="hud-item glass-pill">
-                    <span class="hud-label">Nodes</span>
-                    <span class="hud-value" id="nodesVisited">0 / 0</span>
+                <div class="hud-item">
+                    <span class="hud-icon">📍</span>
+                    <div class="hud-text">
+                        <span class="hud-label">Visited</span>
+                        <span class="hud-value" id="nodesVisited">0 / 0</span>
+                    </div>
                 </div>
-                <div class="hud-item glass-pill mode-badge" id="modeBadge">
-                    <span class="hud-value">Closed Loop</span>
+                <div class="hud-item mode-badge" id="modeBadge">
+                    <span class="hud-icon">🔄</span>
+                    <div class="hud-text">
+                        <span class="hud-label">Mode</span>
+                        <span class="hud-value">Closed</span>
+                    </div>
                 </div>
             </div>
 
-            <!-- ── Canvas ── -->
-            <div class="canvas-wrapper glass-panel" id="canvasWrapper">
-                <canvas id="gameCanvas"></canvas>
+            <!-- ── Grid Board ── -->
+            <div class="grid-board" id="gridBoard">
+                <!-- Cells rendered by JS -->
+            </div>
+
+            <!-- ── Legend ── -->
+            <div class="legend">
+                <div class="legend-item">
+                    <span class="legend-dot legend-empty"></span>
+                    <span>Passable</span>
+                </div>
+                <div class="legend-item">
+                    <span class="legend-dot legend-blocked"></span>
+                    <span>Obstacle</span>
+                </div>
+                <div class="legend-item">
+                    <span class="legend-dot legend-checkpoint"></span>
+                    <span>Checkpoint</span>
+                </div>
+                <div class="legend-item">
+                    <span class="legend-dot legend-origin"></span>
+                    <span>Start</span>
+                </div>
+                <div class="legend-item">
+                    <span class="legend-dot legend-path"></span>
+                    <span>Your Path</span>
+                </div>
             </div>
 
             <!-- ── Controls ── -->
             <div class="controls">
-                <button class="btn-secondary" id="undoBtn" title="Undo last node">
+                <button class="btn-secondary" id="undoBtn">
                     ↩ Undo
                 </button>
-                <button class="btn-secondary" id="clearBtn" title="Clear entire path">
+                <button class="btn-secondary" id="clearBtn">
                     ✕ Clear
                 </button>
-                <button class="btn-primary" id="submitBtn" title="Submit your path">
-                    <span class="btn-glow"></span>
+                <button class="btn-primary" id="submitBtn">
                     ✓ Submit Path
                 </button>
-                <button class="btn-secondary" id="newGameBtn" title="Start a new game">
+                <button class="btn-secondary" id="newGameBtn">
                     ⟳ New Game
                 </button>
+            </div>
+
+            <!-- ── Replay Banner (shown during optimal path replay) ── -->
+            <div class="replay-banner" id="replayBanner" style="display:none;">
+                <div>
+                    <div class="replay-title">🏆 Optimal Route Replay</div>
+                    <div class="replay-costs">
+                        <span class="replay-your" id="replayYourCost"></span>
+                        <span class="replay-best" id="replayBestCost"></span>
+                    </div>
+                </div>
+                <button class="btn-replay-done" id="replayDoneBtn">Got it →</button>
             </div>
         </div>
 
         <!-- ── Result Modal ── -->
         <div class="modal-overlay" id="resultModal" style="display:none;">
-            <div class="modal glass-panel">
+            <div class="modal">
                 <div class="modal-icon" id="resultIcon">🏆</div>
                 <h2 id="resultTitle">Result</h2>
                 <p id="resultMessage"></p>
@@ -135,8 +185,22 @@
                     </div>
                 </div>
 
+                <!-- Efficiency bar -->
+                <div class="efficiency-bar-wrap" id="efficiencyBarWrap" style="display:none;">
+                    <div class="efficiency-bar-label">
+                        <span>Route Efficiency</span>
+                        <span id="efficiencyPct">0%</span>
+                    </div>
+                    <div class="efficiency-bar-track">
+                        <div class="efficiency-bar-fill" id="efficiencyBarFill"></div>
+                    </div>
+                </div>
+
+                <button class="btn-show-optimal" id="showOptimalBtn" style="display:none;">
+                    🗺 Show Optimal Path
+                </button>
+
                 <button class="btn-primary" id="playAgainBtn">
-                    <span class="btn-glow"></span>
                     Play Again
                 </button>
             </div>
